@@ -323,12 +323,102 @@ def build_dataset(
 
     race_ids = session.exec(query).all()
     frames = []
-    for race_id in race_ids:
-        df = build_race_features(session, race_id)
-        if require_result and df["place_number"].isna().all():
-            continue
-        frames.append(df)
+    # 2026-11-20: 全レース分のORMオブジェクトがセッションに溜まり、メモリを3GB以上使っていた
+    # (メモリ1GBのサーバーではスワップで何時間も終わらなかった)。読み込み専用の別セッションで回し、
+    # 一定件数ごとに手放す。作る特徴量は変わらない。
+    with Session(session.get_bind()) as reader:
+        for i, race_id in enumerate(race_ids):
+            df = build_race_features(reader, race_id)
+            if not (require_result and df["place_number"].isna().all()):
+                frames.append(df)
+            if i % 500 == 499:
+                reader.expunge_all()
 
     if not frames:
         return pd.DataFrame()
     return pd.concat(frames, ignore_index=True)
+
+
+# 2026-11-20: サーバー(メモリ1GBの小さなVM)で毎日の予想を動かすため、
+# 作った特徴量を保存して使い回す。1レースの特徴量は、そのレース自身のデータと、
+# 同会場の直近7日(_MEET_WINDOW_DAYS)の結果だけで決まる。
+# 結果の取り直しは直近3日分なので、直近 _RECENT_REBUILD_DAYS 日のレースだけ毎回作り直せば、
+# 全部作り直した場合と同じ表になる。特徴量の作り方(このファイル)が変わったら保存分は捨てて作り直す。
+_RECENT_REBUILD_DAYS = 14
+
+
+def _features_version() -> str:
+    import hashlib
+    from pathlib import Path
+
+    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
+
+
+def build_dataset_cached(
+    session: Session,
+    cache_path,
+    stadium_numbers: list[int] | None = None,
+    date_to: str | None = None,
+) -> pd.DataFrame:
+    """build_dataset(require_result=True)と同じ表を、保存済みの特徴量を使い回して作る。"""
+    from pathlib import Path
+
+    cache_path = Path(cache_path)
+    version = _features_version()
+    cached = pd.DataFrame()
+    if cache_path.exists():
+        try:
+            saved = pd.read_pickle(cache_path)
+            if saved.attrs.get("features_version") == version:
+                cached = saved
+        except Exception:
+            cached = pd.DataFrame()
+
+    # 並び順を元の build_dataset と同じにするため、同じ条件のクエリでレースIDの順番を取る
+    query = select(Race.id)
+    if stadium_numbers is not None:
+        query = query.where(Race.stadium_number.in_(stadium_numbers))
+    if date_to is not None:
+        query = query.where(Race.date <= date_to)
+    order = session.exec(query).all()
+    dates = dict(session.exec(select(Race.id, Race.date)).all())
+    races = [(rid, dates[rid]) for rid in order]
+
+    end = date_to or max((d for _, d in races), default="9999-12-31")
+    rebuild_from = (
+        datetime.strptime(end, "%Y-%m-%d") - timedelta(days=_RECENT_REBUILD_DAYS)
+    ).strftime("%Y-%m-%d")
+    wanted = {rid for rid, _ in races}
+    if not cached.empty:
+        keep = cached["race_id"].isin(wanted) & (cached["date"] < rebuild_from)
+        cached = cached[keep]
+    have = set(cached["race_id"].unique()) if not cached.empty else set()
+
+    frames = [cached] if not cached.empty else []
+    with Session(session.get_bind()) as reader:
+        for i, (race_id, _) in enumerate(races):
+            if race_id in have:
+                continue
+            df = build_race_features(reader, race_id)
+            if not df["place_number"].isna().all():
+                frames.append(df)
+            if i % 500 == 499:
+                reader.expunge_all()
+    if not frames:
+        return pd.DataFrame()
+    out = pd.concat(frames, ignore_index=True)
+    # 元の build_dataset と同じ並び(クエリが返したレースの順。レース内の艇の並びは作ったときのまま)
+    pos = {rid: i for i, (rid, _) in enumerate(races)}
+    out = (
+        out.assign(_pos=out["race_id"].map(pos))
+        .sort_values("_pos", kind="stable")
+        .drop(columns="_pos")
+        .reset_index(drop=True)
+    )
+
+    to_save = out[out["date"] < rebuild_from].copy()
+    to_save.attrs["features_version"] = version
+    tmp = cache_path.with_suffix(".tmp")
+    to_save.to_pickle(tmp)
+    tmp.replace(cache_path)
+    return out

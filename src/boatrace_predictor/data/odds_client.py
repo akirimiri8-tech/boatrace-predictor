@@ -96,7 +96,12 @@ class OddsClient:
                 self._playwright.stop()
 
     def fetch_odds(
-        self, stadium_number: int, target_date: date, race_number: int
+        self,
+        stadium_number: int,
+        target_date: date,
+        race_number: int,
+        # 配信API版(FeedOddsClient)と呼び方を揃えるため。ここでは使わない
+        minutes_before: int | None = None,
     ) -> tuple[dict[int, float], dict[int, tuple[float, float]]]:
         assert self._browser is not None, "with OddsClient() as client: の中で使うこと"
         url = (

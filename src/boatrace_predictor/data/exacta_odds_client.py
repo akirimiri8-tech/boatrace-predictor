@@ -106,19 +106,22 @@ def _pick_feed_odds(
 ) -> dict[str, float]:
     """配信APIの記録から1つ選び {'1-2': 3.5, ...} で返す。無ければ空。
     minutes_before 指定時はその時点の記録、無指定時は60秒以内に取られた最新の記録。"""
+    # 2026-11-20: 配信APIを作り直し、記録の項目名が変わった
+    # (記録時刻 recorded_at / 時点 timing="m12" など / 2連単 exacta)。
     best: tuple[datetime, dict[str, Any]] | None = None
     for snap in snapshots:
-        captured = datetime.fromisoformat(snap["captured_at"])
+        captured = datetime.fromisoformat(snap["recorded_at"])
         if minutes_before is not None:
-            if snap.get("label") != f"{minutes_before}m":
+            if snap.get("timing") != f"m{minutes_before}":
                 continue
         elif (now - captured).total_seconds() > _FEED_MAX_AGE_SECONDS:
             continue
         if best is None or captured > best[0]:
-            best = (captured, snap["odds"])
+            best = (captured, snap.get("exacta") or {})
     if best is None:
         return {}
-    return {k: float(v) for k, v in best[1].items() if v is not None}
+    # 値が無い・0.0 の並びは欠場や発売なしなので含めない(直接取得のときと同じ扱い)
+    return {k: float(v) for k, v in best[1].items() if v}
 
 
 def _fetch_from_feed(
@@ -130,7 +133,13 @@ def _fetch_from_feed(
     minutes_before: int | None,
     wait_seconds: float,
 ) -> dict[str, float]:
-    params = {"date": race_date.replace("-", ""), "venue": stadium_number, "race": race_number, "type": "exacta"}
+    params: dict[str, Any] = {
+        "date": race_date.replace("-", ""),
+        "venue": stadium_number,
+        "race": race_number,
+    }
+    if minutes_before is not None:
+        params["timing"] = f"m{minutes_before}"
     deadline = time.monotonic() + wait_seconds
     with httpx.Client(headers={"Authorization": f"Bearer {token}"}, timeout=10) as client:
         while True:
@@ -157,7 +166,8 @@ def fetch_exacta_odds(
     feed_url, feed_token = os.environ.get(_FEED_URL_ENV), os.environ.get(_FEED_TOKEN_ENV)
     if feed_url and feed_token:
         return _fetch_from_feed(
-            feed_url, feed_token, stadium_number, race_date, race_number, minutes_before, wait_seconds
+            feed_url, feed_token, stadium_number, race_date, race_number,
+            minutes_before, wait_seconds,
         )
     # 2026-11-20: 公式サイトは自動アクセスを拒否(403)している。クラウド実行で配信APIが未設定のときは
     # 公式サイトに取りに行かず、何も記録しない(新しい配信APIをつなぐまでの空き期間)。

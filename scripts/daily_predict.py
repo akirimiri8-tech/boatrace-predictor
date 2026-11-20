@@ -57,6 +57,7 @@ _MAX_POLL_SECONDSを最大5時間台まで伸ばし、「朝に1回でも起動�
 import argparse
 import ctypes
 import os
+import pickle
 import subprocess
 import sys
 import threading
@@ -138,11 +139,12 @@ def _prevent_sleep():
 from boatrace_predictor.config import STADIUMS, settings
 from boatrace_predictor.data.client import BoatraceOpenAPIClient
 from boatrace_predictor.data.exacta_odds_client import fetch_exacta_odds
+from boatrace_predictor.data.feed_odds_client import FeedOddsClient, feed_configured
 from boatrace_predictor.data.odds_client import OddsClient
 from boatrace_predictor.data.parts_exchange_client import PartsExchangeClient
 from boatrace_predictor.features.blend_ev import blended_exacta_picks
 from boatrace_predictor.features.calibration import apply_course_calibration, fit_course_calibration
-from boatrace_predictor.features.dataset import build_dataset, build_race_features
+from boatrace_predictor.features.dataset import build_dataset_cached, build_race_features
 from boatrace_predictor.features.encodings import apply_course_encodings, fit_course_encodings
 from boatrace_predictor.features.finish_pattern import fit_finish_pattern, rerank_with_pattern
 from boatrace_predictor.models import ranking
@@ -333,9 +335,16 @@ def _sweep_snapshots(session, odds_client, target_date, snap_pending: dict) -> N
             win_odds = None
             if t not in _SNAPSHOT_EXACTA_ONLY:
                 try:
-                    win_odds, _ = odds_client.fetch_odds(info["stadium"], target_date, info["number"])
+                    win_odds, _ = odds_client.fetch_odds(
+                        info["stadium"], target_date, info["number"], minutes_before=t // 60
+                    )
                 except Exception as e:
                     logger.warning(f"  オッズスナップショット取得失敗(race_id={race_id}, {t}s): {e}")
+                    continue
+                # 2026-11-20: 配信APIはその時点の記録を取り終えるまで数秒〜数十秒かかる。まだ無ければ
+                # 窓が閉じるまで次の見回りでもう一度見る(ここで諦めると、その時点が毎回抜けてしまう)。
+                if not win_odds and isinstance(odds_client, FeedOddsClient):
+                    info["done"].discard(t)
                     continue
             if win_odds:
                 save_odds_snapshot(
@@ -377,9 +386,14 @@ def _sweep_all(session, odds_client, target_date, pending, final_done, snap_pend
 
 
 def _fit_models(history):
-    """(model_name, predict_fn) のリストを返す。predict_fn(df) -> pd.Series[win_prob的なスコア]"""
+    """学習済みの部品 (logistic_model, preprocessor, ranker) を返す。"""
     logistic_model = train(history)
     preprocessor, ranker = ranking.train_ranker(history)
+    return logistic_model, preprocessor, ranker
+
+
+def _model_fns(logistic_model, preprocessor, ranker):
+    """(model_name, predict_fn) のリストを返す。predict_fn(df) -> pd.Series[win_prob的なスコア]"""
     return [
         (PRIMARY_MODEL, lambda df: ranking.predict_scores(preprocessor, ranker, df)),
         ("logistic_regression", lambda df: predict_win_probability(logistic_model, df)),
@@ -413,66 +427,105 @@ def main() -> None:
     init_db()
 
     with Session(engine) as session:
-        # 1. target_dateより前の結果データだけで学習する(未来データを混ぜない)
-        raw_history = build_dataset(
-            session,
-            stadium_numbers=args.stadiums,
-            date_to=(target_date - timedelta(days=1)).isoformat(),
+        # 2026-11-20: サーバー(小さなVM)では学習に30分以上かかる。学習には前日までのデータしか
+        # 使わないので、同じ日・同じ会場の組なら学習結果を使い回せる。1日の最初の実行で学習して
+        # 保存し、その日の2回目以降の実行は読み込むだけにする。
+        cache_path = settings.db_path.parent / (
+            f"model-cache-{target_date}-{'_'.join(map(str, sorted(args.stadiums)))}.pkl"
         )
-        raw_history = raw_history[raw_history["is_normal_finish"]].reset_index(drop=True)
-        if raw_history.empty or raw_history["is_win"].sum() == 0:
-            logger.error(f"{target_date}より前の学習データが無いため予想できません")
-            return
-
-        # 2026-09-15: モデル学習用と、キャリブレーション補正フィット用を分ける
-        # (直近20%の日付をキャリブレーション専用に確保)。同じデータで学習と
-        # キャリブレーションを両方やると補正曲線が学習データに過剰適合し、
-        # 未知のレースでの実際のズレを正しく補正できないため。データが少ない
-        # 序盤はキャリブレーション用データが確保できないので学習データをそのまま流用する。
-        dates = sorted(raw_history["date"].unique())
-        split_idx = int(len(dates) * 0.8)
-        if 0 < split_idx < len(dates):
-            train_cutoff = dates[split_idx]
-            model_train_raw = raw_history[raw_history["date"] < train_cutoff].reset_index(drop=True)
-            calib_raw = raw_history[raw_history["date"] >= train_cutoff].reset_index(drop=True)
+        cached = None
+        if cache_path.exists():
+            try:
+                cached = pickle.loads(cache_path.read_bytes())
+                logger.info(f"学習済みモデルを読み込みました: {cache_path.name}")
+            except Exception as e:
+                logger.warning(f"学習済みモデルの読み込みに失敗(学習し直す): {e}")
+        if cached is not None:
+            encodings, finish_pattern, fitted, course_calibration, summary = cached
+            models = _model_fns(*fitted)
+            logger.info(summary)
         else:
-            model_train_raw = raw_history
-            calib_raw = raw_history
+            # 1. target_dateより前の結果データだけで学習する(未来データを混ぜない)
+            # 2026-11-20: 作った特徴量を data/features-cache.pkl に保存して使い回す(中身は同じ表)
+            raw_history = build_dataset_cached(
+                session,
+                settings.db_path.parent / "features-cache.pkl",
+                stadium_numbers=args.stadiums,
+                date_to=(target_date - timedelta(days=1)).isoformat(),
+            )
+            raw_history = raw_history[raw_history["is_normal_finish"]].reset_index(drop=True)
+            if raw_history.empty or raw_history["is_win"].sum() == 0:
+                logger.error(f"{target_date}より前の学習データが無いため予想できません")
+                return
 
-        encodings = fit_course_encodings(model_train_raw)
-        history = apply_course_encodings(model_train_raw, encodings)
-        calib_df = apply_course_encodings(calib_raw, encodings)
+            # 2026-09-15: モデル学習用と、キャリブレーション補正フィット用を分ける
+            # (直近20%の日付をキャリブレーション専用に確保)。同じデータで学習と
+            # キャリブレーションを両方やると補正曲線が学習データに過剰適合し、
+            # 未知のレースでの実際のズレを正しく補正できないため。データが少ない
+            # 序盤はキャリブレーション用データが確保できないので学習データをそのまま流用する。
+            dates = sorted(raw_history["date"].unique())
+            split_idx = int(len(dates) * 0.8)
+            if 0 < split_idx < len(dates):
+                train_cutoff = dates[split_idx]
+                model_train_raw = raw_history[raw_history["date"] < train_cutoff].reset_index(drop=True)
+                calib_raw = raw_history[raw_history["date"] >= train_cutoff].reset_index(drop=True)
+            else:
+                model_train_raw = raw_history
+                calib_raw = raw_history
 
-        # 2着・3着はモデルのスコア順に並べるだけでは艇同士の関係(出目の偏り)を
-        # 無視することになるため、1着コースから見た2着・3着コースの経験分布で
-        # 組み直す(features/finish_pattern.py)。2026-08-23、YouTube調査をきっかけに
-        # 検証: 2連単の的中率が19.8%→21.6%、2連複が27.7%→29.9%に改善(train_frac
-        # 0.5〜0.8の複数分割で再現確認済み)。1着の予想自体は変えない。
-        finish_pattern = fit_finish_pattern(history)
-        models = _fit_models(history)
+            encodings = fit_course_encodings(model_train_raw)
+            history = apply_course_encodings(model_train_raw, encodings)
+            calib_df = apply_course_encodings(calib_raw, encodings)
 
-        # 2026-08-22発覚・2026-09-15対処: ロジスティック回帰の予測確率は全体平均では
-        # 実際の勝率とほぼ一致するが、コース別に見ると系統的にズレていた
-        # (例: コース4は予測28.4% vs 実際21.2%)。学習には使っていないcalib_dfで
-        # コース別isotonic回帰をフィットし、EV計算に使う確率をこれで補正する。
-        # 別途確保したtest期間で検証済み(補正後はコース4が21.2% vs 実際21.2%と一致)。
-        logistic_predict_fn = next(fn for name, fn in models if name == "logistic_regression")
-        calib_raw_prob = logistic_predict_fn(calib_df)
-        course_calibration = fit_course_calibration(calib_df, calib_raw_prob)
+            # 2着・3着はモデルのスコア順に並べるだけでは艇同士の関係(出目の偏り)を
+            # 無視することになるため、1着コースから見た2着・3着コースの経験分布で
+            # 組み直す(features/finish_pattern.py)。2026-08-23、YouTube調査をきっかけに
+            # 検証: 2連単の的中率が19.8%→21.6%、2連複が27.7%→29.9%に改善(train_frac
+            # 0.5〜0.8の複数分割で再現確認済み)。1着の予想自体は変えない。
+            finish_pattern = fit_finish_pattern(history)
+            fitted = _fit_models(history)
+            models = _model_fns(*fitted)
 
-        logger.info(
-            f"学習データ: {history['race_id'].nunique()}レース"
-            f"({history['date'].min()}〜{history['date'].max()})"
-            f" / キャリブレーション用: {calib_df['race_id'].nunique()}レース"
-        )
+            # 2026-08-22発覚・2026-09-15対処: ロジスティック回帰の予測確率は全体平均では
+            # 実際の勝率とほぼ一致するが、コース別に見ると系統的にズレていた
+            # (例: コース4は予測28.4% vs 実際21.2%)。学習には使っていないcalib_dfで
+            # コース別isotonic回帰をフィットし、EV計算に使う確率をこれで補正する。
+            # 別途確保したtest期間で検証済み(補正後はコース4が21.2% vs 実際21.2%と一致)。
+            logistic_predict_fn = next(fn for name, fn in models if name == "logistic_regression")
+            calib_raw_prob = logistic_predict_fn(calib_df)
+            course_calibration = fit_course_calibration(calib_df, calib_raw_prob)
+
+            summary = (
+                f"学習データ: {history['race_id'].nunique()}レース"
+                f"({history['date'].min()}〜{history['date'].max()})"
+                f" / キャリブレーション用: {calib_df['race_id'].nunique()}レース"
+            )
+            logger.info(summary)
+            try:
+                for old in cache_path.parent.glob("model-cache-*.pkl"):
+                    old.unlink()
+                tmp = cache_path.with_suffix(".tmp")
+                tmp.write_bytes(
+                    pickle.dumps((encodings, finish_pattern, fitted, course_calibration, summary))
+                )
+                tmp.replace(cache_path)
+            except Exception as e:  # 保存に失敗しても予想は続ける
+                logger.warning(f"学習済みモデルの保存に失敗: {e}")
 
         # OddsClientとPartsExchangeClientはどちらも公式サイトをPlaywrightで開くが、
         # sync_playwright()を同一プロセスで2回起動すると衝突する(2026-08-24判明)ため、
         # ブラウザを1つだけ起動して両方に共有させる。ポーリングループ全体で使い回す。
-        need_browser = not (args.skip_odds and args.skip_parts)
+        # 2026-11-20: オッズ配信APIが設定されていれば、単勝・複勝もそこから読む(ブラウザ不要)。
+        use_feed = feed_configured() and not args.skip_odds
+        need_browser = not ((args.skip_odds or use_feed) and args.skip_parts)
         playwright_ctx = sync_playwright().start() if need_browser else None
         browser = playwright_ctx.chromium.launch(headless=True) if playwright_ctx else None
-        odds_client = None if args.skip_odds else OddsClient(browser=browser).__enter__()
+        if args.skip_odds:
+            odds_client = None
+        elif use_feed:
+            odds_client = FeedOddsClient().__enter__()
+        else:
+            odds_client = OddsClient(browser=browser).__enter__()
         parts_client = None if args.skip_parts else PartsExchangeClient(browser=browser).__enter__()
 
         predicted_race_ids: set[int] = set()

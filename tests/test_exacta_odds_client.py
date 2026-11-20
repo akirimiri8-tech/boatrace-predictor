@@ -38,15 +38,17 @@ _NOW = datetime(2026, 11, 18, 19, 24, 30, tzinfo=timezone(timedelta(hours=9)))
 
 
 def _snap(label: str, captured_at: str, odds: dict) -> dict:
-    return {"label": label, "captured_at": captured_at, "odds": odds}
+    # 配信APIの記録の形(2026-11-20〜)。label は "12m" 形式で受け取り、API の "m12" 形式に直す
+    return {"timing": "m" + label.rstrip("m"), "recorded_at": captured_at, "exacta": odds,
+            "win": {}, "place": {}}
 
 
 def test_feed_picks_snapshot_for_requested_time_point() -> None:
     snaps = [
         _snap("12m", "2026-11-18T19:12:00+09:00", {"1-2": 3.0}),
-        _snap("7m", "2026-11-18T19:17:00+09:00", {"1-2": 2.8, "1-3": None}),
+        _snap("7m", "2026-11-18T19:17:00+09:00", {"1-2": 2.8, "1-3": None, "1-4": 0.0}),
     ]
-    # 欠場などで値の無い並びは含めない(直接取得のときと同じ扱い)
+    # 欠場・発売なしで値の無い並び(null / 0.0)は含めない(直接取得のときと同じ扱い)
     assert _pick_feed_odds(snaps, _NOW, 7) == {"1-2": 2.8}
     # 見回りが窓の後半に来ても、その時点の記録なら古くても使う
     assert _pick_feed_odds(snaps, _NOW, 12) == {"1-2": 3.0}
