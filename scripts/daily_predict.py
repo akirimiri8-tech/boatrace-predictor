@@ -213,7 +213,7 @@ def _kelly_entries(win_prob: dict, win_odds: dict) -> dict:
 
 def _sweep_final_odds(session, odds_client, target_date, pending: dict, final_done: set) -> None:
     """締切約2分前のレースのオッズを取り直してKellyLogFinalに保存する(失敗しても本体は止めない)。"""
-    if odds_client is None or not pending:
+    if odds_client is None or not pending or _FEED_WIN_ONE_MIN_ONLY.is_set():
         return
     now = _now_jst()
     for race_id, info in pending.items():
@@ -255,6 +255,9 @@ _LIVE_PROBS: dict[int, dict[int, float]] = {}
 # _sweep_snapshotsが回らなかったため。1分前だけは専用スレッドで、メインの処理と無関係に
 # 締切62秒前〜5秒前に取りに行く(レースごとに別スレッドで取得し、DB書き込みはリトライ)。
 _ONE_MIN_WORKER_ACTIVE = threading.Event()
+# 2026-11-21: 配信APIを使うときは、単勝・複勝を締切1分前の記録だけで扱う(feed_odds_client.py参照)。
+# 12・7・2分前の単勝は記録せず、ケリーの最終記録と1分前の単勝記録は1分前の専用スレッドで行う。
+_FEED_WIN_ONE_MIN_ONLY = threading.Event()
 _ONE_MIN_START_SECONDS = 62
 _ONE_MIN_MIN_SECONDS = 5
 
@@ -286,6 +289,36 @@ def _fetch_and_save_one_minute(race_id: int, info: dict, target_date) -> None:
                     picks = blended_exacta_picks(_LIVE_PROBS[race_id], exacta, min_ev=1.1)
                     save_live_picks(sess, race_id, stamp, picks)
                     sess.commit()
+            break
+        except OperationalError as e:  # メインスレッドの書き込みと衝突(database is locked)
+            logger.warning(f"  1分前の保存をリトライ({attempt + 1}/6, race_id={race_id}): {e}")
+            time.sleep(1.5)
+    else:
+        return
+    if _FEED_WIN_ONE_MIN_ONLY.is_set():
+        _save_one_minute_win(race_id, info, target_date, stamp)
+
+
+def _save_one_minute_win(race_id: int, info: dict, target_date, stamp: str) -> None:
+    """配信APIの1分前の単勝を、単勝スナップショット(1分前)とケリーの最終記録に保存する。"""
+    from sqlalchemy.exc import OperationalError
+
+    try:
+        with FeedOddsClient() as client:
+            win_odds, _ = client.fetch_odds(info["stadium"], target_date, info["number"])
+    except Exception as e:
+        logger.warning(f"  1分前の単勝オッズ取得失敗(race_id={race_id}): {e}")
+        return
+    if not win_odds:
+        return  # 1分前の記録が無い、または0.0倍を含む(売れ始め)ので使わない
+    entries = _kelly_entries(_LIVE_PROBS.get(race_id, {}), win_odds)
+    for attempt in range(6):
+        try:
+            with Session(engine) as sess:
+                save_odds_snapshot(sess, race_id, 1, stamp, win_odds)
+                if entries:
+                    save_kelly_log(sess, race_id, stamp, entries, final=True)
+                sess.commit()
             return
         except OperationalError as e:  # メインスレッドの書き込みと衝突(database is locked)
             logger.warning(f"  1分前の保存をリトライ({attempt + 1}/6, race_id={race_id}): {e}")
@@ -333,18 +366,13 @@ def _sweep_snapshots(session, odds_client, target_date, snap_pending: dict) -> N
                 continue
             info["done"].add(t)
             win_odds = None
-            if t not in _SNAPSHOT_EXACTA_ONLY:
+            if t not in _SNAPSHOT_EXACTA_ONLY and not _FEED_WIN_ONE_MIN_ONLY.is_set():
                 try:
                     win_odds, _ = odds_client.fetch_odds(
                         info["stadium"], target_date, info["number"], minutes_before=t // 60
                     )
                 except Exception as e:
                     logger.warning(f"  オッズスナップショット取得失敗(race_id={race_id}, {t}s): {e}")
-                    continue
-                # 2026-11-20: 配信APIはその時点の記録を取り終えるまで数秒〜数十秒かかる。まだ無ければ
-                # 窓が閉じるまで次の見回りでもう一度見る(ここで諦めると、その時点が毎回抜けてしまう)。
-                if not win_odds and isinstance(odds_client, FeedOddsClient):
-                    info["done"].discard(t)
                     continue
             if win_odds:
                 save_odds_snapshot(
@@ -517,6 +545,8 @@ def main() -> None:
         # ブラウザを1つだけ起動して両方に共有させる。ポーリングループ全体で使い回す。
         # 2026-11-20: オッズ配信APIが設定されていれば、単勝・複勝もそこから読む(ブラウザ不要)。
         use_feed = feed_configured() and not args.skip_odds
+        if use_feed:
+            _FEED_WIN_ONE_MIN_ONLY.set()
         need_browser = not ((args.skip_odds or use_feed) and args.skip_parts)
         playwright_ctx = sync_playwright().start() if need_browser else None
         browser = playwright_ctx.chromium.launch(headless=True) if playwright_ctx else None

@@ -4,20 +4,23 @@
 単勝・複勝もブラウザ(Playwright)で取りに行かず、配信APIの記録を読む。
 接続先と合言葉は環境変数 ODDS_FEED_URL / ODDS_FEED_TOKEN で渡す(コードやリポジトリには置かない)。
 
-配信側は締切の12・7・2・1分前に記録する。時点を指定すればその記録を、指定しなければ
-直近(5分以内)の記録を返す。無ければ空を返す(待たない。メインの見回りを止めないため)。
+配信側は締切の12・7・2・1分前に記録するが、単勝・複勝は締切1分前の記録だけを使う。
+2026-11-21: 単勝・複勝は売れる量が少なく、12・7・2分前は数枚の投票で大きく動く
+(未発売の艇は0.0倍、同じ枚数の艇は同じ倍率が並ぶ)。読み取りの誤りではなく元の数字が
+そうなっているが、参考の期待値やケリー計算に使うと異常値になるため使わない。
+1分前の記録でも0.0倍が1艇でもあれば、まだ売れ始めとみなして丸ごと捨てる。
+無ければ空を返す(待たない。メインの見回りを止めないため)。
 """
 
 import os
-from datetime import date, datetime, timedelta, timezone
+from datetime import date
 from typing import Any
 
 import httpx
 
 _FEED_URL_ENV = "ODDS_FEED_URL"
 _FEED_TOKEN_ENV = "ODDS_FEED_TOKEN"
-_MAX_AGE_SECONDS = 300.0
-_JST = timezone(timedelta(hours=9))
+WIN_PLACE_TIMING = "m1"
 
 
 def feed_configured() -> bool:
@@ -25,26 +28,19 @@ def feed_configured() -> bool:
 
 
 def pick_win_place(
-    snapshots: list[dict[str, Any]], now: datetime, minutes_before: int | None
+    snapshots: list[dict[str, Any]],
 ) -> tuple[dict[int, float], dict[int, tuple[float, float]]]:
-    best: tuple[datetime, dict[str, Any]] | None = None
-    for snap in snapshots:
-        captured = datetime.fromisoformat(snap["recorded_at"])
-        if minutes_before is not None:
-            if snap.get("timing") != f"m{minutes_before}":
-                continue
-        elif (now - captured).total_seconds() > _MAX_AGE_SECONDS:
-            continue
-        if not snap.get("win"):
-            continue
-        if best is None or captured > best[0]:
-            best = (captured, snap)
-    if best is None:
+    """締切1分前の記録から単勝・複勝を取り出す。無い・0.0倍を含む場合は空。"""
+    snap = next((s for s in snapshots if s.get("timing") == WIN_PLACE_TIMING), None)
+    if snap is None or not snap.get("win"):
         return {}, {}
-    win = {int(k): float(v) for k, v in best[1]["win"].items() if v is not None}
+    raw = snap["win"]
+    if any(v is None or float(v) <= 0.0 for v in raw.values()):
+        return {}, {}
+    win = {int(k): float(v) for k, v in raw.items()}
     place: dict[int, tuple[float, float]] = {}
-    for k, v in (best[1].get("place") or {}).items():
-        if v and len(v) == 2 and None not in v:
+    for k, v in (snap.get("place") or {}).items():
+        if v and len(v) == 2 and None not in v and min(v) > 0.0:
             place[int(k)] = (float(v[0]), float(v[1]))
     return win, place
 
@@ -71,13 +67,15 @@ class FeedOddsClient:
         race_number: int,
         minutes_before: int | None = None,
     ) -> tuple[dict[int, float], dict[int, tuple[float, float]]]:
+        """締切1分前の単勝・複勝。minutes_beforeは互換のためだけに受け取り、1以外なら空を返す。"""
+        if minutes_before is not None and minutes_before != 1:
+            return {}, {}
         params: dict[str, Any] = {
             "date": f"{target_date:%Y%m%d}",
             "venue": stadium_number,
             "race": race_number,
+            "timing": WIN_PLACE_TIMING,
         }
-        if minutes_before is not None:
-            params["timing"] = f"m{minutes_before}"
         resp = self._client.get(self._base + "/v1/odds", params=params)
         resp.raise_for_status()
-        return pick_win_place(resp.json()["snapshots"], datetime.now(_JST), minutes_before)
+        return pick_win_place(resp.json()["snapshots"])

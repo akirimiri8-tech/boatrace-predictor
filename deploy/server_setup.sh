@@ -48,6 +48,7 @@ Wants=network-online.target
 User=predictor
 WorkingDirectory=$DEST
 EnvironmentFile=/etc/predictor/predictor.env
+Environment=PYTHONUNBUFFERED=1
 ExecStart=/bin/bash $DEST/scripts/server_loop.sh
 Restart=always
 RestartSec=60
