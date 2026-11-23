@@ -385,6 +385,18 @@ def _sweep_snapshots(session, odds_client, target_date, snap_pending: dict) -> N
                 exacta = fetch_exacta_odds(
                     info["stadium"], str(target_date), info["number"], minutes_before=t // 60
                 )
+                # 2026-11-23: 配信APIはその時点の記録を取り終えるまで数秒〜数十秒かかる。まだ無ければ
+                # 窓が閉じるまで次の見回りでもう一度見る(11/22は単勝を1分前だけにした際にこの再試行も
+                # 消してしまい、12・7・2分前の2連単がほぼ全レースで抜けた)。
+                if not exacta and _FEED_WIN_ONE_MIN_ONLY.is_set():
+                    info["done"].discard(t)
+                    continue
+                # 2026-11-23: 配信APIはその時点の記録を取り終えるまで数秒〜数十秒かかる。まだ無ければ
+                # 窓が閉じるまで次の見回りでもう一度見る。11/21に単勝側の取り直しを外した際、
+                # 2連単の取り直しも一緒に消えて、12・7・2分前が毎回抜けていた(11/22〜23)。
+                if not exacta and feed_configured():
+                    info["done"].discard(t)
+                    continue
                 if exacta:
                     save_exacta_odds_snapshot(
                         session, race_id, t // 60, now.isoformat(timespec="seconds"), exacta
