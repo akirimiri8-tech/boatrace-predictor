@@ -10,6 +10,7 @@ import itertools
 import numpy as np
 
 A = 0.2
+MIN_WIN_PROB = 0.001
 PAIRS = list(itertools.permutations(range(1, 7), 2))
 NAMES = [f"{a}-{b}" for a, b in PAIRS]
 
@@ -22,6 +23,11 @@ def blended_exacta_picks(
     if len(win_probs) != 6 or any(i not in win_probs for i in range(1, 7)):
         return []
     if len(exacta_odds) < 30 or any(exacta_odds.get(n, 0.0) <= 1.0 for n in NAMES):
+        return []
+    # 2026-11-26: 勝率がほぼ0の艇がいるレースは見送る。出走表の成績が欠けた選手(例: A1なのに全国勝率0.0)を
+    # モデルが「勝ち目なし」と判定し、その艇がらみの確率が他の並びに押し出されて1レースで20点も候補が出ていた。
+    # 11/10〜26の候補145点のうち34点(7レース)がこのケースで、的中0。
+    if min(win_probs.values()) < MIN_WIN_PROB:
         return []
     p = np.array([max(win_probs[i], 1e-6) for i in range(1, 7)])
     p /= p.sum()
