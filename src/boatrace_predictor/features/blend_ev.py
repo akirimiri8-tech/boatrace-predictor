@@ -11,6 +11,7 @@ import numpy as np
 
 A = 0.2
 MIN_WIN_PROB = 0.001
+CAP_ODDS = 50.0  # 評価の中心にしている『1分前オッズ50倍以下』の上限
 PAIRS = list(itertools.permutations(range(1, 7), 2))
 NAMES = [f"{a}-{b}" for a, b in PAIRS]
 
@@ -39,4 +40,15 @@ def blended_exacta_picks(
     pb = np.exp(A * np.log(pm + 1e-12) + (1 - A) * np.log(q))
     pb /= pb.sum()
     ev = pb * od
-    return [(NAMES[j], float(od[j]), float(pb[j]), float(ev[j])) for j in range(30) if ev[j] >= min_ev]
+    # 2026-12-12: 1レースに候補が3〜7点出る日が続いた(ユーザー指摘「買い目が多すぎる」)。
+    # 11/10〜12/12の1分前オッズで比べると、全部買うのと期待値1位だけ買うのとで回収率に差はなかった
+    # (上限なし 94%→115%、50倍以下 95%→90%、どちらも誤差の範囲)ため、点数の少ない方にする。
+    # 期待値1位(全体)と、50倍以下の中での期待値1位の最大2点。
+    chosen = []
+    for mask in (np.ones(30, bool), od <= CAP_ODDS):
+        cand = np.where(mask & (ev >= min_ev))[0]
+        if len(cand):
+            j = int(cand[np.argmax(ev[cand])])
+            if j not in chosen:
+                chosen.append(j)
+    return [(NAMES[j], float(od[j]), float(pb[j]), float(ev[j])) for j in sorted(chosen)]

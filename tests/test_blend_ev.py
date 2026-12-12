@@ -24,3 +24,13 @@ def test_underpriced_combo_is_picked():
     odds["1-2"] = 200.0  # 本命絡みなのに高すぎるオッズ
     picks = blended_exacta_picks(probs, odds, min_ev=1.1)
     assert any(name == "1-2" for name, *_ in picks)
+
+
+def test_at_most_two_picks_per_race():
+    # 2026-12-12: 候補が多くても、期待値1位(全体)と50倍以下の期待値1位の最大2点に絞る
+    probs = {1: 0.6, 2: 0.1, 3: 0.1, 4: 0.1, 5: 0.05, 6: 0.05}
+    odds = _uniform_odds(40.0)
+    for n in ("1-2", "1-3", "1-4", "2-1", "3-1"):
+        odds[n] = 200.0
+    picks = blended_exacta_picks(probs, odds, min_ev=1.1)
+    assert 1 <= len(picks) <= 2
